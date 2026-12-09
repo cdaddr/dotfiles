@@ -1,4 +1,4 @@
--- deferred: file explorer, opened on demand via <Leader>o/<Leader>O
+-- deferred: file explorer, opened on demand via <d-o>/<d-O>
 later(function()
   vim.pack.add({
     "https://github.com/stevearc/oil.nvim",
@@ -29,10 +29,10 @@ later(function()
     },
   })
 
-  vim.keymap.set("n", "<Leader>o", function()
+  vim.keymap.set("n", "<d-o>", function()
     require("oil").open_float()
   end, { desc = "Open Oil (float)" })
-  vim.keymap.set("n", "<Leader>O", function()
+  vim.keymap.set("n", "<d-O>", function()
     require("oil").open()
   end, { desc = "Open Oil" })
 end)

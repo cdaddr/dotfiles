@@ -56,10 +56,39 @@ map("n", "<f5>", function()
   vim.cmd("restart +:qall!")
 end, { desc = "Save session and restart nvim" })
 
--- toggle qf
-map("n", [[\q]], ":copen<cr>", { desc = "Toggle quickfix list" })
-map("n", [[\Q]], ":cclose<cr>", { desc = "Close quickfix list" })
-map("n", "<leader>m", "<cmd>silent make! | cwindow<cr>", { desc = ":make and open quickfix on errors" })
+map("n", "<d-q>", function()
+  if vim.fn.getqflist({ winid = 0 }).winid ~= 0 then
+    vim.cmd.cclose()
+  else
+    vim.cmd("botright copen")
+  end
+end, { desc = "Toggle quickfix list" })
+
+map("n", "<leader>m", function()
+  -- makeprg/errorformat are buffer-local, so from the qf window :make would run the
+  -- global default, find no errors, and close the list
+  if vim.bo.buftype == "quickfix" then
+    vim.cmd.wincmd("p")
+  end
+  vim.cmd("silent make!")
+  local first_error
+  for i, e in ipairs(vim.fn.getqflist()) do
+    if e.valid == 1 then
+      first_error = i
+      break
+    end
+  end
+  if first_error then
+    local win = vim.api.nvim_get_current_win()
+    vim.cmd("botright copen")
+    vim.api.nvim_set_current_win(win)
+    -- without this, ]q after a fresh :make! skips the first error
+    vim.cmd.cc({ count = first_error })
+  else
+    vim.cmd.cclose()
+    vim.notify("make: ok")
+  end
+end, { desc = ":make, show quickfix on errors, close it on success" })
 
 map("x", ">", ">gv")
 map("x", "<", "<gv")

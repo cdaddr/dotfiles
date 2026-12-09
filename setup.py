@@ -8,6 +8,7 @@
 import argparse
 import os
 import plistlib
+import re
 import subprocess
 import time
 from contextlib import contextmanager
@@ -87,7 +88,7 @@ def symlink(src, target):
     target.symlink_to(src)
     ok(str(target))
 
-# output passes through: brew prompts (cask sudo) and errors must be visible
+# output passes through so prompts and errors stay visible
 def run_visible(label, *cmd):
     rc = subprocess.run(cmd).returncode
     if rc == 0:
@@ -97,8 +98,50 @@ def run_visible(label, *cmd):
 
 # homebrew (install only; upgrading 100+ formulae is slow, so it's opt-in)
 
+BREWFILE = f"--file={DOTFILES}/Brewfile"
+
+# where a Brewfile entry is declared, as "Brewfile.common:146"
+def brewfile_location(name):
+    pattern = re.compile(rf'^\s*\w+\s+"([^"]*/)?{re.escape(name)}"')
+    for path in (DOTFILES / "Brewfile.common", DOTFILES / f"Brewfile.{HOST}"):
+        if not path.exists():
+            continue
+        for num, line in enumerate(path.read_text().splitlines(), 1):
+            if pattern.match(line):
+                return f"{path.name}:{num}"
+    return "Brewfile"
+
+# Brewfile entries brew still considers uninstalled, as (kind, name)
+def brew_missing():
+    r = subprocess.run(["brew", "bundle", "check", "--verbose", BREWFILE, "--no-upgrade"],
+                       capture_output=True, text=True)
+    # brew writes the list to stderr
+    found = re.findall(r"^→ (.+?) (\S+) needs to be installed", r.stdout + r.stderr, re.MULTILINE)
+    return [(kind.lower(), name) for kind, name in found]
+
+# entries `brew bundle install` failed on; the drift check uses this to spot conflicts
+missing = []
+
+def brew_bundle_install():
+    label = "brew bundle install"
+    cmd = ["brew", "bundle", "install", BREWFILE, "--no-upgrade"]
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        ok(label)
+        return
+    missing.extend(brew_missing())
+    lines = []
+    if missing:
+        lines.append(f"{len(missing)} Brewfile entry(ies) could not be installed:")
+        lines += [f"    {kind} {name}  ({brewfile_location(name)})" for kind, name in missing]
+    else:
+        lines.append(f"brew exited {rc}, but `brew bundle check` reports nothing missing")
+    lines.append('brew\'s own error message is in the output above, under "* homebrew"')
+    lines.append(f"to retry just this step: {' '.join(cmd)}")
+    fail(label, "\n".join(lines))
+
 with section("homebrew"):
-    run_visible("brew bundle install", "brew", "bundle", "install", f"--file={DOTFILES}/Brewfile", "--no-upgrade")
+    brew_bundle_install()
     if ARGS.upgrade:
         run_visible("brew upgrade", "brew", "upgrade")
 
@@ -285,18 +328,56 @@ with section("launch agents"):
 
 # drift check
 
+UNINSTALL = {"cask": "brew uninstall --cask", "formula": "brew uninstall", "tap": "brew untap"}
+
+# parse `brew bundle cleanup` dry-run output into (kind, name) pairs
+def parse_unlisted(text):
+    kinds = {"casks": "cask", "formulae": "formula"}
+    out, kind = [], None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("Would ") and line.endswith(":"):
+            word = line[:-1].split()[-1]
+            kind = "tap" if line.startswith("Would untap") else kinds.get(word, word)
+        elif line and kind:
+            out += [(kind, name) for name in line.split()]
+    return out
+
+# "kitty@nightly" and "kitty" are versions of one package and usually can't coexist
+def base(name):
+    return name.split("/")[-1].split("@")[0]
+
+def drift_detail(unlisted):
+    lines = ["installed on this machine but not declared in the Brewfile:"]
+    lines += [f"    {kind} {name}" for kind, name in unlisted]
+    conflicts = [(k, n, want) for k, n in unlisted for _, want in missing if base(n) == base(want)]
+    for kind, name, want in conflicts:
+        loc = brewfile_location(want)
+        lines += [
+            "",
+            f'{name} is another version of "{want}", which the Brewfile asks for ({loc}).',
+            "brew can't install both, which is probably why `brew bundle install` failed. pick one:",
+            f'    keep {name}: change {loc} to {kind} "{name}"',
+            f"    switch to {want}: {UNINSTALL.get(kind, 'brew uninstall')} {name} && just setup",
+        ]
+    rest = [(k, n) for k, n in unlisted if (k, n) not in {(k, n) for k, n, _ in conflicts}]
+    if rest:
+        lines += ["", "for each one, either:" if not conflicts else "for the others, either:"]
+        lines.append(f"    keep it: `just triage` adds it to Brewfile.common or Brewfile.{HOST}")
+        for kind in dict.fromkeys(k for k, _ in rest):
+            names = " ".join(n for k, n in rest if k == kind)
+            cmd = f"{UNINSTALL[kind]} {names}" if kind in UNINSTALL else f"brew bundle cleanup {BREWFILE} --force (removes everything listed)"
+            lines.append(f"    remove it: {cmd}")
+    return "\n".join(lines)
+
 with section("homebrew drift"):
-    r = subprocess.run(
-        ["brew", "bundle", "cleanup", f"--file={DOTFILES}/Brewfile"],
-        capture_output=True, text=True,
-    )
+    r = subprocess.run(["brew", "bundle", "cleanup", BREWFILE], capture_output=True, text=True)
     # the "Would `brew cleanup`" block is cache/old-version housekeeping, not drift
-    unlisted = r.stdout.split("Would `brew cleanup`")[0].strip()
+    unlisted = parse_unlisted(r.stdout.split("Would `brew cleanup`")[0])
     if not unlisted:
         ok("no unlisted packages")
     else:
-        indented = "\n".join(f"    {line}" for line in unlisted.splitlines())
-        fail("homebrew drift", f"packages not in Brewfile (run 'brew bundle cleanup --file={DOTFILES}/Brewfile --force' to remove):\n{indented}")
+        fail("homebrew drift", drift_detail(unlisted))
 
 # report
 
